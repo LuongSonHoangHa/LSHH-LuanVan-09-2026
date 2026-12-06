@@ -13,9 +13,22 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from PIL import Image
 
 from shopee_match.config import MODEL_ORDER, MODEL_SPECS, RuntimePaths
+from shopee_match.engine.explain import (
+    PairExplanationResult,
+    PairGradCAMResult,
+    SingleExplanationResult,
+    SingleGradCAMResult,
+    compute_clip_pair_gradcam,
+    compute_clip_single_gradcam,
+    compute_nfnet_pair_gradcam,
+    compute_nfnet_single_gradcam,
+    compute_pair_text_occlusion,
+    compute_single_text_occlusion,
+)
 from shopee_match.engine.factory import build_model_bundle, resolve_device
 from shopee_match.engine.retrieval import fuse_weighted_concat, l2_normalize
 from shopee_match.models.layers import load_trainable_state_dict, move_batch_to_device
@@ -454,6 +467,117 @@ class PairwiseInferenceEngine:
             bundle.model.eval()
             self.bundles[key] = bundle
 
+    def encode_early_concat_from_base(self, img_emb: np.ndarray, txt_emb: np.ndarray) -> np.ndarray:
+        """Compute L2-normalized Early Concat MLP embeddings from precomputed NFNet + E5 vectors."""
+        if "early_concat" not in self.bundles:
+            self.load_models(selected_keys=("early_concat",))
+        if "early_concat" not in self.bundles:
+            raise RuntimeError("Model 'early_concat' is not available (checkpoint missing).")
+        bundle = self.bundles["early_concat"]
+        img_n = l2_normalize(np.asarray(img_emb, dtype=np.float32))
+        txt_n = l2_normalize(np.asarray(txt_emb, dtype=np.float32))
+        concat = np.concatenate([img_n, txt_n], axis=1).astype(np.float32)
+        with torch.inference_mode():
+            feat_t = torch.from_numpy(concat).to(self.device)
+            emb = bundle.model.encode_batch({"features": feat_t}).float().cpu().numpy()
+        return l2_normalize(emb)
+
+    def encode_items(
+        self,
+        images: Sequence[Image.Image],
+        titles: Sequence[str],
+        model_key: str,
+    ) -> Dict[str, np.ndarray]:
+        """Encode one or more (image, title) items into L2-normalized Base embeddings for `model_key`.
+
+        For `late_fusion` and `early_concat`, the returned dictionary also includes the intermediate
+        `e5_large` and `nfnet_f0` matrices so callers (e.g. SQLite catalog) can cache them for free.
+        """
+        if model_key not in MODEL_SPECS:
+            raise KeyError(f"Unknown model_key '{model_key}'. Valid keys: {list(MODEL_SPECS)}")
+        if len(images) != len(titles):
+            raise ValueError(f"images ({len(images)}) and titles ({len(titles)}) must have the same length.")
+        if len(titles) == 0:
+            return {}
+
+        self.load_models(selected_keys=(model_key,))
+        clean_titles = [str(t).strip() for t in titles]
+
+        out: Dict[str, np.ndarray] = {}
+        with torch.inference_mode():
+            if model_key in ("e5_large", "late_fusion", "early_concat"):
+                if "e5_large" not in self.bundles:
+                    raise RuntimeError("Model 'e5_large' is not available (checkpoint missing).")
+                bundle = self.bundles["e5_large"]
+                spec = MODEL_SPECS["e5_large"]
+                batch = bundle.collate_fn([{"text": spec.text_prefix + t} for t in clean_titles])
+                batch = move_batch_to_device(batch, self.device)
+                txt_out = bundle.model.encode_batch(batch).float().cpu().numpy()
+                out["e5_large"] = l2_normalize(txt_out)
+
+            if model_key in ("nfnet_f0", "late_fusion", "early_concat"):
+                if "nfnet_f0" not in self.bundles:
+                    raise RuntimeError("Model 'nfnet_f0' is not available (checkpoint missing).")
+                bundle = self.bundles["nfnet_f0"]
+                rgb_imgs = [im.convert("RGB") for im in images]
+                img_tensor = torch.stack([bundle.eval_transform(im) for im in rgb_imgs], dim=0)
+                batch = move_batch_to_device({"image": img_tensor}, self.device)
+                img_out = bundle.model.encode_batch(batch).float().cpu().numpy()
+                out["nfnet_f0"] = l2_normalize(img_out)
+
+            if model_key == "late_fusion":
+                alpha = float(self.eval_params["late_fusion"].get("alpha", 0.40))
+                out["late_fusion"] = fuse_weighted_concat(out["nfnet_f0"], out["e5_large"], alpha=alpha)
+
+            elif model_key == "early_concat":
+                out["early_concat"] = self.encode_early_concat_from_base(out["nfnet_f0"], out["e5_large"])
+
+            elif model_key == "clip_frozen":
+                if "clip_frozen" not in self.bundles:
+                    raise RuntimeError("Model 'clip_frozen' is not available.")
+                bundle = self.bundles["clip_frozen"]
+                alpha = float(self.eval_params["clip_frozen"].get("alpha", 0.30))
+                rgb_imgs = [im.convert("RGB") for im in images]
+                batch = bundle.collate_fn(
+                    [{"image": bundle.eval_transform(im), "text": t} for im, t in zip(rgb_imgs, clean_titles)]
+                )
+                batch = move_batch_to_device(batch, self.device)
+                c_img, c_txt = bundle.model.encode_towers(batch)
+                out["clip_frozen"] = fuse_weighted_concat(
+                    c_img.float().cpu().numpy(),
+                    c_txt.float().cpu().numpy(),
+                    alpha=alpha,
+                )
+
+            elif model_key == "clip_finetune":
+                if "clip_finetune" not in self.bundles:
+                    raise RuntimeError("Model 'clip_finetune' is not available (checkpoint missing).")
+                bundle = self.bundles["clip_finetune"]
+                rgb_imgs = [im.convert("RGB") for im in images]
+                batch = bundle.collate_fn(
+                    [{"image": bundle.eval_transform(im), "text": t} for im, t in zip(rgb_imgs, clean_titles)]
+                )
+                batch = move_batch_to_device(batch, self.device)
+                emb = bundle.model.encode_batch(batch).float().cpu().numpy()
+                out["clip_finetune"] = l2_normalize(emb)
+
+        return out
+
+    def encode_single(
+        self,
+        image: Image.Image,
+        title: str,
+        model_key: str,
+    ) -> Tuple[Dict[str, np.ndarray], float]:
+        """Encode a single uploaded (image, title) product and return (1D vectors by model, latency_ms)."""
+        if not isinstance(image, Image.Image):
+            raise ValueError("image must be a PIL.Image instance.")
+        t0 = time.perf_counter()
+        mats = self.encode_items(images=[image], titles=[title], model_key=model_key)
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        vecs = {k: v[0] for k, v in mats.items()}
+        return vecs, latency_ms
+
     def compare_pair(
         self,
         image_a: Image.Image,
@@ -647,6 +771,387 @@ class PairwiseInferenceEngine:
                         )
 
         return [predictions[key] for key in MODEL_ORDER]
+
+    def _encode_e5_texts(self, titles: Sequence[str]) -> np.ndarray:
+        bundle = self.bundles["e5_large"]
+        spec = MODEL_SPECS["e5_large"]
+        with torch.inference_mode():
+            batch = bundle.collate_fn([{"text": spec.text_prefix + str(t).strip()} for t in titles])
+            batch = move_batch_to_device(batch, self.device)
+            txt_out = bundle.model.encode_batch(batch).float().cpu().numpy()
+        return l2_normalize(txt_out)
+
+    def _encode_nfnet_images(self, images: Sequence[Image.Image]) -> np.ndarray:
+        bundle = self.bundles["nfnet_f0"]
+        with torch.inference_mode():
+            img_tensor = torch.stack([bundle.eval_transform(im.convert("RGB")) for im in images], dim=0)
+            batch = move_batch_to_device({"image": img_tensor}, self.device)
+            img_out = bundle.model.encode_batch(batch).float().cpu().numpy()
+        return l2_normalize(img_out)
+
+    def _encode_clip_texts(self, model_key: str, titles: Sequence[str]) -> np.ndarray:
+        bundle = self.bundles[model_key]
+        spec = MODEL_SPECS[model_key]
+        clean = [str(t).strip() for t in titles]
+        try:
+            tokens = bundle.tokenizer(clean, context_length=spec.max_len)
+        except TypeError:
+            tokens = bundle.tokenizer(clean)
+        with torch.inference_mode():
+            tokens = tokens.to(self.device)
+            txt = F.normalize(bundle.model.clip.encode_text(tokens).float(), p=2, dim=1)
+        return txt.cpu().numpy().astype(np.float32)
+
+    def _encode_clip_images(self, model_key: str, images: Sequence[Image.Image]) -> np.ndarray:
+        bundle = self.bundles[model_key]
+        with torch.inference_mode():
+            img_tensor = torch.stack([bundle.eval_transform(im.convert("RGB")) for im in images], dim=0).to(self.device)
+            img = F.normalize(bundle.model.clip.encode_image(img_tensor).float(), p=2, dim=1)
+        return img.cpu().numpy().astype(np.float32)
+
+    def _encode_clip_finetune_from_towers(self, img_emb: np.ndarray, txt_emb: np.ndarray) -> np.ndarray:
+        bundle = self.bundles["clip_finetune"]
+        img_n = l2_normalize(np.asarray(img_emb, dtype=np.float32))
+        txt_n = l2_normalize(np.asarray(txt_emb, dtype=np.float32))
+        concat = np.concatenate([img_n, txt_n], axis=1).astype(np.float32)
+        with torch.inference_mode():
+            feat_t = torch.from_numpy(concat).to(self.device)
+            emb = bundle.model.fusion_mlp(feat_t).float().cpu().numpy()
+        return l2_normalize(emb)
+
+    def explain_pair(
+        self,
+        model_key: str,
+        image_a: Optional[Image.Image],
+        title_a: str,
+        image_b: Optional[Image.Image],
+        title_b: str,
+        alpha: float = 0.52,
+        output_size: int = 280,
+        max_words: int = 32,
+    ) -> PairExplanationResult:
+        """Compute modality-aware explanation (Grad-CAM and/or Word Occlusion) for one thesis model.
+
+        - Text-only (M1): Text Occlusion only
+        - Image-only (M2): Grad-CAM only
+        - Multimodal (M3, M4, M5, M6): both Grad-CAM and Text Occlusion
+        """
+        if model_key not in MODEL_META_BY_KEY:
+            raise KeyError(f"Unknown model_key '{model_key}'. Valid keys: {list(MODEL_META_BY_KEY)}")
+        if not self.is_model_ready(model_key):
+            raise RuntimeError(f"Model '{model_key}' is not ready (checkpoint missing).")
+
+        t0 = time.perf_counter()
+        self.load_models(selected_keys=(model_key,))
+        modality = str(MODEL_META_BY_KEY[model_key]["modality"])
+        clean_a = str(title_a).strip()
+        clean_b = str(title_b).strip()
+
+        gradcam_res: Optional[PairGradCAMResult] = None
+        text_res = None
+
+        if model_key == "e5_large":
+            text_res = compute_pair_text_occlusion(
+                title_a=clean_a,
+                title_b=clean_b,
+                encode_for_a_fn=self._encode_e5_texts,
+                encode_for_b_fn=self._encode_e5_texts,
+                model_key="e5_large",
+                method_label="E5-Large Word Occlusion",
+                max_words=max_words,
+            )
+
+        elif model_key == "nfnet_f0":
+            if image_a is None or image_b is None:
+                raise ValueError("Both image_a and image_b are required for NFNet-F0 Grad-CAM.")
+            bundle = self.bundles["nfnet_f0"]
+            gradcam_res = compute_nfnet_pair_gradcam(
+                model=bundle.model,
+                eval_transform=bundle.eval_transform,
+                image_a=image_a,
+                image_b=image_b,
+                device=self.device,
+                model_key="nfnet_f0",
+                method_label="NFNet-F0 Grad-CAM",
+                alpha=alpha,
+                output_size=output_size,
+            )
+
+        elif model_key == "late_fusion":
+            if image_a is None or image_b is None:
+                raise ValueError("Both image_a and image_b are required for Late Fusion explanation.")
+            alpha_lf = float(self.eval_params["late_fusion"].get("alpha", 0.40))
+            nf_bundle = self.bundles["nfnet_f0"]
+            gradcam_res = compute_nfnet_pair_gradcam(
+                model=nf_bundle.model,
+                eval_transform=nf_bundle.eval_transform,
+                image_a=image_a,
+                image_b=image_b,
+                device=self.device,
+                model_key="late_fusion",
+                method_label=f"NFNet-F0 Grad-CAM (Late Fusion image branch, α={alpha_lf:.2f})",
+                alpha=alpha,
+                output_size=output_size,
+            )
+            img_embs = self._encode_nfnet_images([image_a, image_b])
+            img_a_fixed = img_embs[0:1]
+            img_b_fixed = img_embs[1:2]
+            text_res = compute_pair_text_occlusion(
+                title_a=clean_a,
+                title_b=clean_b,
+                encode_for_a_fn=lambda texts: fuse_weighted_concat(
+                    np.repeat(img_a_fixed, len(texts), axis=0),
+                    self._encode_e5_texts(texts),
+                    alpha=alpha_lf,
+                ),
+                encode_for_b_fn=lambda texts: fuse_weighted_concat(
+                    np.repeat(img_b_fixed, len(texts), axis=0),
+                    self._encode_e5_texts(texts),
+                    alpha=alpha_lf,
+                ),
+                model_key="late_fusion",
+                method_label=f"E5-Large Word Occlusion (Late Fusion text branch, 1-α={1.0 - alpha_lf:.2f})",
+                max_words=max_words,
+            )
+
+        elif model_key == "early_concat":
+            if image_a is None or image_b is None:
+                raise ValueError("Both image_a and image_b are required for Early Concat explanation.")
+            nf_bundle = self.bundles["nfnet_f0"]
+            ec_bundle = self.bundles["early_concat"]
+            txt_orig = self._encode_e5_texts([clean_a, clean_b])
+            img_orig = self._encode_nfnet_images([image_a, image_b])
+            gradcam_res = compute_nfnet_pair_gradcam(
+                model=nf_bundle.model,
+                eval_transform=nf_bundle.eval_transform,
+                image_a=image_a,
+                image_b=image_b,
+                device=self.device,
+                model_key="early_concat",
+                method_label="NFNet-F0 + Early Concat MLP Grad-CAM",
+                early_concat_model=ec_bundle.model,
+                txt_emb_a=txt_orig[0],
+                txt_emb_b=txt_orig[1],
+                alpha=alpha,
+                output_size=output_size,
+            )
+            img_a_fixed = img_orig[0:1]
+            img_b_fixed = img_orig[1:2]
+            text_res = compute_pair_text_occlusion(
+                title_a=clean_a,
+                title_b=clean_b,
+                encode_for_a_fn=lambda texts: self.encode_early_concat_from_base(
+                    np.repeat(img_a_fixed, len(texts), axis=0),
+                    self._encode_e5_texts(texts),
+                ),
+                encode_for_b_fn=lambda texts: self.encode_early_concat_from_base(
+                    np.repeat(img_b_fixed, len(texts), axis=0),
+                    self._encode_e5_texts(texts),
+                ),
+                model_key="early_concat",
+                method_label="E5-Large + Early Concat MLP Word Occlusion",
+                max_words=max_words,
+            )
+
+        elif model_key == "clip_frozen":
+            if image_a is None or image_b is None:
+                raise ValueError("Both image_a and image_b are required for OpenCLIP Frozen explanation.")
+            alpha_cf = float(self.eval_params["clip_frozen"].get("alpha", 0.30))
+            cf_bundle = self.bundles["clip_frozen"]
+            gradcam_res = compute_clip_pair_gradcam(
+                model=cf_bundle.model,
+                eval_transform=cf_bundle.eval_transform,
+                image_a=image_a,
+                image_b=image_b,
+                device=self.device,
+                model_key="clip_frozen",
+                method_label=f"OpenCLIP ViT-B/32 Grad-CAM (Frozen, α={alpha_cf:.2f})",
+                alpha=alpha,
+                output_size=output_size,
+            )
+            img_orig = self._encode_clip_images("clip_frozen", [image_a, image_b])
+            img_a_fixed = img_orig[0:1]
+            img_b_fixed = img_orig[1:2]
+            text_res = compute_pair_text_occlusion(
+                title_a=clean_a,
+                title_b=clean_b,
+                encode_for_a_fn=lambda texts: fuse_weighted_concat(
+                    np.repeat(img_a_fixed, len(texts), axis=0),
+                    self._encode_clip_texts("clip_frozen", texts),
+                    alpha=alpha_cf,
+                ),
+                encode_for_b_fn=lambda texts: fuse_weighted_concat(
+                    np.repeat(img_b_fixed, len(texts), axis=0),
+                    self._encode_clip_texts("clip_frozen", texts),
+                    alpha=alpha_cf,
+                ),
+                model_key="clip_frozen",
+                method_label=f"OpenCLIP XLM-R Word Occlusion (Frozen, 1-α={1.0 - alpha_cf:.2f})",
+                max_words=max_words,
+            )
+
+        elif model_key == "clip_finetune":
+            if image_a is None or image_b is None:
+                raise ValueError("Both image_a and image_b are required for OpenCLIP Fine-tuned explanation.")
+            cft_bundle = self.bundles["clip_finetune"]
+            img_orig = self._encode_clip_images("clip_finetune", [image_a, image_b])
+            txt_orig = self._encode_clip_texts("clip_finetune", [clean_a, clean_b])
+            gradcam_res = compute_clip_pair_gradcam(
+                model=cft_bundle.model,
+                eval_transform=cft_bundle.eval_transform,
+                image_a=image_a,
+                image_b=image_b,
+                device=self.device,
+                model_key="clip_finetune",
+                method_label="OpenCLIP ViT-B/32 + Fusion MLP Grad-CAM",
+                txt_emb_a=txt_orig[0],
+                txt_emb_b=txt_orig[1],
+                alpha=alpha,
+                output_size=output_size,
+            )
+            img_a_fixed = img_orig[0:1]
+            img_b_fixed = img_orig[1:2]
+            text_res = compute_pair_text_occlusion(
+                title_a=clean_a,
+                title_b=clean_b,
+                encode_for_a_fn=lambda texts: self._encode_clip_finetune_from_towers(
+                    np.repeat(img_a_fixed, len(texts), axis=0),
+                    self._encode_clip_texts("clip_finetune", texts),
+                ),
+                encode_for_b_fn=lambda texts: self._encode_clip_finetune_from_towers(
+                    np.repeat(img_b_fixed, len(texts), axis=0),
+                    self._encode_clip_texts("clip_finetune", texts),
+                ),
+                model_key="clip_finetune",
+                method_label="OpenCLIP XLM-R + Fusion MLP Word Occlusion",
+                max_words=max_words,
+            )
+
+        total_ms = (time.perf_counter() - t0) * 1000.0
+        return PairExplanationResult(
+            model_key=model_key,
+            modality=modality,
+            gradcam=gradcam_res,
+            text_occlusion=text_res,
+            total_latency_ms=total_ms,
+        )
+
+    def explain_single(
+        self,
+        model_key: str,
+        image: Optional[Image.Image],
+        title: str,
+        alpha: float = 0.52,
+        output_size: int = 280,
+        max_words: int = 32,
+    ) -> SingleExplanationResult:
+        """Compute modality-aware explanation for a single item (used when SQLite catalog is empty)."""
+        if model_key not in MODEL_META_BY_KEY:
+            raise KeyError(f"Unknown model_key '{model_key}'. Valid keys: {list(MODEL_META_BY_KEY)}")
+        if not self.is_model_ready(model_key):
+            raise RuntimeError(f"Model '{model_key}' is not ready (checkpoint missing).")
+
+        t0 = time.perf_counter()
+        self.load_models(selected_keys=(model_key,))
+        modality = str(MODEL_META_BY_KEY[model_key]["modality"])
+        clean_title = str(title).strip()
+
+        gradcam_res: Optional[SingleGradCAMResult] = None
+        text_res = None
+
+        if model_key in ("nfnet_f0", "late_fusion", "early_concat") and image is not None:
+            nf_bundle = self.bundles["nfnet_f0"]
+            gradcam_res = compute_nfnet_single_gradcam(
+                model=nf_bundle.model,
+                eval_transform=nf_bundle.eval_transform,
+                image=image,
+                device=self.device,
+                model_key=model_key,
+                method_label="NFNet-F0 Grad-CAM",
+                alpha=alpha,
+                output_size=output_size,
+            )
+        elif model_key in ("clip_frozen", "clip_finetune") and image is not None:
+            cb = self.bundles[model_key]
+            gradcam_res = compute_clip_single_gradcam(
+                model=cb.model,
+                eval_transform=cb.eval_transform,
+                image=image,
+                device=self.device,
+                model_key=model_key,
+                method_label="OpenCLIP ViT-B/32 Grad-CAM",
+                alpha=alpha,
+                output_size=output_size,
+            )
+
+        if model_key in ("e5_large", "late_fusion", "early_concat") and clean_title:
+            text_res = compute_single_text_occlusion(
+                title=clean_title,
+                encode_fn=self._encode_e5_texts,
+                model_key=model_key,
+                method_label="E5-Large Word Occlusion",
+                max_words=max_words,
+            )
+        elif model_key in ("clip_frozen", "clip_finetune") and clean_title:
+            text_res = compute_single_text_occlusion(
+                title=clean_title,
+                encode_fn=lambda texts: self._encode_clip_texts(model_key, texts),
+                model_key=model_key,
+                method_label="OpenCLIP XLM-R Word Occlusion",
+                max_words=max_words,
+            )
+
+        total_ms = (time.perf_counter() - t0) * 1000.0
+        return SingleExplanationResult(
+            model_key=model_key,
+            modality=modality,
+            gradcam=gradcam_res,
+            text_occlusion=text_res,
+            total_latency_ms=total_ms,
+        )
+
+    def explain_image_pair(
+        self,
+        image_a: Image.Image,
+        image_b: Image.Image,
+        alpha: float = 0.52,
+        output_size: int = 280,
+    ) -> PairGradCAMResult:
+        """Compute NFNet-F0 pairwise Grad-CAM overlays for two images."""
+        res = self.explain_pair(
+            model_key="nfnet_f0",
+            image_a=image_a,
+            title_a="",
+            image_b=image_b,
+            title_b="",
+            alpha=alpha,
+            output_size=output_size,
+        )
+        assert res.gradcam is not None
+        return res.gradcam
+
+    def explain_single_image(
+        self,
+        image: Image.Image,
+        target_vector: Optional[np.ndarray] = None,
+        alpha: float = 0.52,
+        output_size: int = 280,
+    ) -> SingleGradCAMResult:
+        """Compute NFNet-F0 Grad-CAM overlay for a single image."""
+        if not self.is_model_ready("nfnet_f0"):
+            raise RuntimeError("Model 'nfnet_f0' checkpoint is missing; Grad-CAM requires NFNet-F0.")
+        if "nfnet_f0" not in self.bundles:
+            self.load_models(selected_keys=("nfnet_f0",))
+        bundle = self.bundles["nfnet_f0"]
+        return compute_nfnet_single_gradcam(
+            model=bundle.model,
+            eval_transform=bundle.eval_transform,
+            image=image,
+            device=self.device,
+            target_vector=target_vector,
+            alpha=alpha,
+            output_size=output_size,
+        )
 
     def _unavailable_pred(self, meta: Dict[str, Any], tau: float) -> ModelPrediction:
         return ModelPrediction(
